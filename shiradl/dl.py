@@ -104,13 +104,18 @@ class Dl:
 	def get_ytmusic_watch_playlist(self, video_id):
 		if self.soundcloud:
 			return None
-		ytmusic_watch_playlist = self.ytmusic.get_watch_playlist(video_id)
-		if ytmusic_watch_playlist is None or isinstance(ytmusic_watch_playlist, str):
-			raise Exception(f"Track is not available (None or string) {video_id}")
-		
-		if not ytmusic_watch_playlist["tracks"][0]["length"] and ytmusic_watch_playlist["tracks"][0].get("album"): # type: ignore
+
+		try:
+			ytmusic_watch_playlist = self.ytmusic.get_watch_playlist(video_id)
+			if ytmusic_watch_playlist is None or isinstance(ytmusic_watch_playlist, str):
+				return None
+			first_track = ytmusic_watch_playlist["tracks"][0]
+		except (KeyError, IndexError, TypeError):
+			return None
+
+		if not first_track["length"] and first_track.get("album"):
 			raise Exception(f"Track is not available {video_id}")
-		if not ytmusic_watch_playlist["tracks"][0].get("album"): # type: ignore
+		if not first_track.get("album"):
 			return None
 		return ytmusic_watch_playlist
 
