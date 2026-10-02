@@ -142,51 +142,62 @@ def cli(
 	error_count = 0
 	for i, url in enumerate(download_queue):
 		for j, track in enumerate(url):
-			logger.info(f'Downloading "{track["title"]}" (track {j + 1}/{len(url)} from URL {i + 1}/{len(download_queue)})')
+			track_title = track.get("title") or track.get("id") or "Unknown track"
+			logger.info(f'Downloading "{track_title}" (track {j + 1}/{len(url)} from URL {i + 1}/{len(download_queue)})')
 			try:
+				is_soundcloud = dl.is_soundcloud(track)
 				logger.debug("Getting tags")
-				ytmusic_watch_playlist = dl.get_ytmusic_watch_playlist(track["id"])
+				ytmusic_watch_playlist = dl.get_ytmusic_watch_playlist(track["id"], is_soundcloud)
 
 				dl.tags = None
 				tags = None
 				is_single = False
 				if ytmusic_watch_playlist is None:
-					logger.info("No results on YTMusic API, using Tigerv2 to extract metadata")
+					logger.info("Using yt-dlp metadata" if is_soundcloud else "No results on YTMusic API, using Tigerv2 to extract metadata")
 					tag_track = track
 					if "webpage_url_domain" not in track:
-						tag_track = dl.get_ydl_extract_info(track["url"])
+						full_track = dl.get_ydl_extract_info(track.get("webpage_url") or track.get("original_url") or track["url"])
+						tag_track = dict(track)
+						tag_track.update({key: value for key, value in full_track.items() if value is not None})
 					logger.debug("Starting Tigerv2")
 					tags = smart_metadata(tag_track, temp_path, "JPEG" if dl.cover_format == "jpg" else "PNG", cover_crop)
 					is_single = tags.get("comments") == TIGER_SINGLE
-					if is_single:
+					if is_single or is_soundcloud:
 						tags["comments"] = str(track.get("webpage_url") or track.get("original_url") or track.get("url") or url)
 				else:
 					tags = dl.get_tags(ytmusic_watch_playlist, track)
 					is_single = tags["tracktotal"] == 1
 				logger.debug("Tags applied, fetching MusicBrainz Database")
-				tags = musicbrainz_enrich_tags(tags, dl.get_output_extension() == ".mp3", dl.exclude_tags)
+				output_extension = dl.get_output_extension(is_soundcloud)
+				tags = musicbrainz_enrich_tags(tags, output_extension == ".mp3", dl.exclude_tags)
 				# pprint(tags)
 				logger.debug("Applied MusicBrainz Tags")
 				if cover_img:
-					local_img_bytes = get_cover_local(cover_img, track["url"] if dl.soundcloud else track["id"], dl.soundcloud)
+					local_img_bytes = get_cover_local(cover_img, track.get("url", "") if is_soundcloud else track["id"], is_soundcloud)
 					if local_img_bytes is not None:
 						tags["cover_bytes"] = local_img_bytes
 				logger.debug("Applied cover Image")
-				final_location = dl.get_final_location(tags, dl.get_output_extension(), is_single, single_folder)
+				final_location = dl.get_final_location(
+					tags,
+					output_extension,
+					is_single,
+					single_folder,
+					track.get("_shiradl_playlist_name"),
+				)
 				logger.debug(f'Final location is "{final_location}"')
-				temp_location = dl.get_temp_location(track["id"])	
+				temp_location = dl.get_temp_location(track["id"], is_soundcloud)
 				if not final_location.exists() or overwrite:
 					logger.debug(f'Downloading to "{temp_location}"')
 					if no_download:
-						dl.stub_download(temp_location)
-					elif dl.soundcloud is False:
+						dl.stub_download(temp_location, is_soundcloud)
+					elif not is_soundcloud:
 						dl.download(track["id"], temp_location)
 					else:
-						dl.download_souncloud(track.get("original_url") or track["webpage_url"], temp_location)
-					
-					fixed_location = dl.get_fixed_location(track["id"])
+						dl.download_soundcloud(tag_track.get("original_url") or tag_track.get("webpage_url") or tag_track["url"], temp_location)
+
+					fixed_location = dl.get_fixed_location(track["id"], is_soundcloud)
 					logger.debug(f'Remuxing to "{fixed_location}"')
-					dl.fixup(temp_location, fixed_location)
+					dl.fixup(temp_location, fixed_location, is_soundcloud)
 					logger.debug("Applying tags")
 					metadata_applier(tags, fixed_location, dl.exclude_tags)
 					# if dl.soundcloud is False:
@@ -208,7 +219,7 @@ def cli(
 			except Exception:
 				error_count += 1
 				logger.error(
-					f'Failed to download "{track["title"]}" (track {j + 1}/{len(url)} from URL ' + f"{i + 1}/{len(download_queue)})",
+					f'Failed to download "{track_title}" (track {j + 1}/{len(url)} from URL ' + f"{i + 1}/{len(download_queue)})",
 					exc_info=print_exceptions,
 				)
 				logging.exception("")

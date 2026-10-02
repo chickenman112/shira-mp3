@@ -49,9 +49,23 @@ class Dl:
 
 		self.dump_json = dump_json
 		self.tags: Tags | None = None 
-		self.soundcloud = False
 		self.default_ydl_opts = {"progress": True, "quiet": True, "no_warnings": True, "fixup": "never"}
 		self.use_playlist_name = use_playlist_name
+
+	@staticmethod
+	def is_soundcloud(item: dict | str) -> bool:
+		if isinstance(item, str):
+			return "soundcloud.com" in item.lower()
+		values = (
+			item.get("_shiradl_source"),
+			item.get("webpage_url_domain"),
+			item.get("webpage_url"),
+			item.get("original_url"),
+			item.get("url"),
+			item.get("extractor"),
+			item.get("extractor_key"),
+		)
+		return any("soundcloud" in str(value).lower() for value in values if value)
 
 	def get_ydl_extract_info(self, url) -> dict:
 		ydl_opts: dict[str, str | bool] = {"quiet": True, "no_warnings": True, "extract_flat": True}
@@ -64,10 +78,18 @@ class Dl:
 			return info
 
 	def get_download_queue(self, url):
-		url = url.split("&")[0]
 		download_queue = []
 		ydl_extract_info: dict = self.get_ydl_extract_info(url)
-		
+		is_soundcloud = self.is_soundcloud(ydl_extract_info) or self.is_soundcloud(url)
+		seen_urls = {url}
+		while ydl_extract_info.get("_type") in ("url", "url_transparent") and not ydl_extract_info.get("id"):
+			redirect_url = ydl_extract_info.get("url")
+			if not redirect_url or redirect_url in seen_urls:
+				raise Exception(f"Failed to resolve redirected URL {url}")
+			seen_urls.add(redirect_url)
+			ydl_extract_info = self.get_ydl_extract_info(redirect_url)
+			is_soundcloud = is_soundcloud or self.is_soundcloud(ydl_extract_info) or self.is_soundcloud(redirect_url)
+
 		if self.dump_json:
 			# audio_formats = [ x for x in ydl_extract_info["formats"] if "acodec" in x and x["acodec"] != "none" ]
 			# audio_formats = sorted(audio_formats, key = lambda x: x["quality"], reverse=True)
@@ -76,24 +98,29 @@ class Dl:
 			json.dump(ydl_extract_info, f, indent=4, ensure_ascii=False)
 			f.close()
 
-		if "soundcloud" in ydl_extract_info["webpage_url"] :
-			# f = open("info.json", "w", encoding="utf8")
-			# json.dump(ydl_extract_info, f, indent=4, ensure_ascii=False)
-			# f.close()
-			
-			# raise Exception("Not a YouTube URL")
-			if str(self.final_path) == "./YouTube Music":
-				self.final_path = Path("./SoundCloud")
-			self.soundcloud = True
-		if "MPREb_" in ydl_extract_info["webpage_url_basename"]:
+		if "MPREb_" in ydl_extract_info.get("webpage_url_basename", ""):
 			ydl_extract_info = self.get_ydl_extract_info(ydl_extract_info["url"])
-		if "playlist" in ydl_extract_info["webpage_url_basename"]:
-			if self.use_playlist_name:
-				playlist_name = ydl_extract_info.get("title", "Unknown Playlist")
-				self.final_path = self.final_path / self.get_sanizated_string(playlist_name, True)
-			download_queue.extend(ydl_extract_info["entries"])
-		if "watch" in ydl_extract_info["webpage_url_basename"] or self.soundcloud:
-			download_queue.append(ydl_extract_info)
+
+		entries = ydl_extract_info.get("entries")
+		if entries is not None:
+			entries = [entry for entry in entries if entry is not None]
+			playlist_name = ydl_extract_info.get("title") or "Unknown Playlist"
+			for index, entry in enumerate(entries, start=1):
+				track = dict(entry)
+				if is_soundcloud or self.is_soundcloud(track):
+					track["_shiradl_source"] = "soundcloud"
+					track["album"] = track.get("album") or playlist_name
+				track["playlist"] = track.get("playlist") or playlist_name
+				track["playlist_index"] = track.get("playlist_index") or index
+				track["n_entries"] = track.get("n_entries") or len(entries)
+				if self.use_playlist_name:
+					track["_shiradl_playlist_name"] = playlist_name
+				download_queue.append(track)
+		else:
+			track = dict(ydl_extract_info)
+			if is_soundcloud:
+				track["_shiradl_source"] = "soundcloud"
+			download_queue.append(track)
 		return download_queue
 
 	def get_artist(self, artist_list):
@@ -101,8 +128,8 @@ class Dl:
 			return artist_list[0]["name"]
 		return ", ".join([i["name"] for i in artist_list][:-1]) + f' & {artist_list[-1]["name"]}'
 
-	def get_ytmusic_watch_playlist(self, video_id):
-		if self.soundcloud:
+	def get_ytmusic_watch_playlist(self, video_id, is_soundcloud = False):
+		if is_soundcloud:
 			return None
 
 		try:
@@ -176,22 +203,22 @@ class Dl:
 				dirty_string = dirty_string[: self.truncate - 4]
 		return dirty_string.strip()
 
-	def get_temp_location(self, song_id):
-		if self.soundcloud:
+	def get_temp_location(self, song_id, is_soundcloud = False):
+		if is_soundcloud:
 			return self.temp_path / f"{song_id}.mp3"
 		return self.temp_path / f"{song_id}.m4a"
 
-	def get_fixed_location(self, song_id):
-		if self.soundcloud or self.encode_mp3:
+	def get_fixed_location(self, song_id, is_soundcloud = False):
+		if is_soundcloud or self.encode_mp3:
 			return self.temp_path / f"{song_id}_fixed.mp3"
 		return self.temp_path / f"{song_id}_fixed.m4a"
 
-	def get_output_extension(self):
-		if self.soundcloud or self.encode_mp3:
+	def get_output_extension(self, is_soundcloud = False):
+		if is_soundcloud or self.encode_mp3:
 			return ".mp3"
 		return ".m4a"
 
-	def get_final_location(self, tags, extension = ".m4a", is_single = False, single_folders = False):
+	def get_final_location(self, tags, extension = ".m4a", is_single = False, single_folders = False, playlist_name = None):
 		final_location_folder = self.template_folder.split("/")
 		final_location_file = self.template_file.split("/")
 
@@ -217,15 +244,18 @@ class Dl:
 		final_location_file = [self.get_sanizated_string(i.format(**filename_safe_tags), True) for i in final_location_file[:-1]] + [
 			self.get_sanizated_string(final_location_file[-1].format(**filename_safe_tags), False) + extension
 		]
-		return self.final_path.joinpath(*final_location_folder).joinpath(*final_location_file)
+		base_path = self.final_path
+		if playlist_name:
+			base_path = base_path / self.get_sanizated_string(playlist_name, True)
+		return base_path.joinpath(*final_location_folder).joinpath(*final_location_file)
 
 	def get_cover_location(self, final_location):
 		return final_location.parent / f"Cover.{self.cover_format}"
 
-	def stub_download(self, temp_location: Path):
+	def stub_download(self, temp_location: Path, is_soundcloud = False):
 		"""Create a minimal silent audio stub for metadata-only testing."""
 		temp_location.parent.mkdir(parents=True, exist_ok=True)
-		codec = "libmp3lame" if self.soundcloud else "aac"
+		codec = "libmp3lame" if is_soundcloud else "aac"
 		subprocess.run(
 			[
 				str(self.ffmpeg_location), "-loglevel", "error",
@@ -243,24 +273,31 @@ class Dl:
 		with YoutubeDL(ydl_opts) as ydl:
 			ydl.download("music.youtube.com/watch?v=" + video_id)
 
-	def download_souncloud(self, url, temp_location):
+	def download_soundcloud(self, url, temp_location):
 		# opus is obviously a better format, however:
 		# it's debatable whether soundcloud's mp3 is better than their opus
 		# because they might just use lower quality audio for opus (there have been complaints)
 		# this can be possibly later changed, for now we'll stick to mp3
-		ydl_opts = {**self.default_ydl_opts, "format": "mp3", "outtmpl": str(temp_location)}
+		ydl_opts = {**self.default_ydl_opts, "format": "bestaudio[ext=mp3]/bestaudio", "outtmpl": str(temp_location)}
 
 		if self.cookies_location is not None:
 			ydl_opts["cookiefile"] = str(self.cookies_location)
 		with YoutubeDL(ydl_opts) as ydl:
 			ydl.download(url)
 
-	def fixup(self, temp_location, fixed_location):
+	def download_souncloud(self, url, temp_location):
+		"""Backward-compatible alias for the old misspelled method name."""
+		self.download_soundcloud(url, temp_location)
+
+	def fixup(self, temp_location, fixed_location, is_soundcloud = False):
 		fixup = [self.ffmpeg_location, "-loglevel", "error", "-i", temp_location]
-		if self.encode_mp3 and not self.soundcloud:
+		codec = self.get_audio_codec(temp_location)
+		if (self.encode_mp3 and not is_soundcloud) or (is_soundcloud and codec != "mp3"):
 			subprocess.run([*fixup, "-vn", "-c:a", "libmp3lame", "-b:a", "320k", fixed_location], check=True)
 			return
-		codec = self.get_audio_codec(temp_location)
+		if is_soundcloud:
+			subprocess.run([*fixup, "-vn", "-c", "copy", fixed_location], check=True)
+			return
 		if codec == "opus":
 			fixup.extend(["-f", "mp4"])
 		subprocess.run([*fixup, "-movflags", "+faststart", "-c", "copy", fixed_location], check=True)	

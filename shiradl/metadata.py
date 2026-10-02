@@ -77,6 +77,8 @@ def smart_tag(list_of_keys: list[str], data_obj: dict, additional_values: list[s
 
 	# filter out none and 'null'
 	cleaned_tags = list(filter(lambda x: x is not None and x != "null", tags))
+	if not cleaned_tags:
+		return "", []
 
 	counts = Counter(cleaned_tags) # count how many times a string occurs in the tags list
 	counts_entries = list(counts.items())
@@ -111,7 +113,12 @@ def youtube_extractor(info):
 	return md_keys, add_values
 
 def soundcloud_extractor(info):
-	md_keys = { "title": ["title", "fulltitle"], "artist": ["uploader"], "albumartist": ["uploader"], "album": [] }
+	md_keys = {
+		"title": ["title", "track", "fulltitle"],
+		"artist": ["artist", "uploader", "creator"],
+		"albumartist": ["artist", "uploader", "creator"],
+		"album": ["album", "playlist"],
+	}
 	add_values = { "title": [], "artist": [], "albumartist": [], "album": [], "year": [], }
 
 	return md_keys, add_values
@@ -188,14 +195,18 @@ def smart_metadata(info, temp_location: Path, cover_format = "JPEG", cover_crop_
 	md["artist"], others["artist"] = smart_tag(md_keys["artist"], info, add_values["artist"])
 	md["albumartist"], others["albumartist"] = smart_tag(md_keys["albumartist"], info, [md["artist"]] + add_values["albumartist"])
 
-	md["title"] = clean_title(str(md["title"]))
+	raw_title = str(md["title"]).strip()
+	md["title"] = clean_title(raw_title) or raw_title or "Unknown Track"
 
 	# fallback: title (Single) => album, only if there is no album yet
-	if ("album" not in info) and len(add_values["album"]) == 0:
+	if not info.get("album") and not info.get("playlist") and len(add_values["album"]) == 0:
 		add_values["album"].append(f"{md['title']} (Single)")
 
 	md["album"], others["album"] = smart_tag(md_keys["album"], info, add_values["album"])
 	md["year"], md["date"] = get_year(info)
+	if domain == "soundcloud.com":
+		md["track"] = int(info.get("playlist_index") or 1)
+		md["tracktotal"] = int(info.get("n_entries") or 1)
 
 	if "(Single)" in md["album"]:
 		md["comments"] = TIGER_SINGLE # TODO remove this later?
