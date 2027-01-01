@@ -1,3 +1,5 @@
+"""Add MusicBrainz IDs without clearing existing library metadata."""
+
 import json
 import os
 
@@ -5,16 +7,15 @@ import click
 from mediafile import FileTypeError, MediaFile
 
 from .musicbrainz import MBSong
-from .util import TermColors, end_path, pprint, progprint
+from .util import end_path
 
-# Define supported extensions list using the keys from the TYPES dictionary
-SONG_EXTS = ["mp3", "aac", "alac", "ogg", "opus", "flac", "ape", "wv", "mpc", "asf", "aiff", "dsf", "wav"]
-MBID_TAG_KEYS = ["mb_releasetrackid", "mb_releasegroupid", "mb_artistid", "mb_albumartistid"]
+SONG_EXTS = {"mp3", "aac", "m4a", "alac", "ogg", "opus", "flac", "ape", "wv", "mpc", "asf", "aiff", "dsf", "wav"}
+MBID_TAG_KEYS = ("mb_trackid", "mb_releasetrackid", "mb_releasegroupid", "mb_artistid", "mb_albumartistid")
+MULTI_IDS = {"mb_artistid", "mb_albumartistid"}
 
-# Function to check if a file is a supported song file
+
 def is_supported_song_file(filename):
-	ext = os.path.splitext(filename)[1][1:]
-	if ext.lower() in SONG_EXTS:
+	if os.path.splitext(filename)[1][1:].lower() in SONG_EXTS:
 		return True
 	try:
 		MediaFile(filename)
@@ -23,117 +24,109 @@ def is_supported_song_file(filename):
 		return False
 
 
-def process_directory(directory_or_file: click.Path, fetch_complete: bool, fetch_partial: bool, dry_run: bool, debug: bool):
-	if not os.path.exists(str(directory_or_file)):
-		print(f"[error]: Path '{directory_or_file}' does not exist.")
-		return
-	if os.path.isfile(str(directory_or_file)):
-		process_song(str(directory_or_file), 0, 1, fetch_complete, fetch_partial, dry_run, debug)
-		print()
-		return
-	for root, _, files in os.walk(str(directory_or_file)):
-		for i in range(len(files)):
-			f = files[i]
-			filepath = os.path.join(root, f)
-			if not is_supported_song_file(filepath):
-				continue
+def process_directory(directory_or_file, fetch_complete, fetch_partial, dry_run, debug):
+	failed = 0
+	if os.path.isfile(directory_or_file):
+		return int(process_song(str(directory_or_file), 0, 1, fetch_complete, fetch_partial, dry_run, debug) is False)
+	for root, _, files in os.walk(directory_or_file):
+		for i, name in enumerate(files):
+			filepath = os.path.join(root, name)
 			try:
-				process_song(filepath, i, len(files), fetch_complete, fetch_partial, dry_run, debug)
-				# print()
-			except Exception as e:
-				print(f"Error processing song '{filepath}':")
-				print(e)
-		progprint(100, 100, message=f"Processed all files in {end_path(root, 2)}")
-	print()
+				if is_supported_song_file(filepath):
+					if process_song(filepath, i, len(files), fetch_complete, fetch_partial, dry_run, debug) is False:
+						failed += 1
+			except Exception as error:
+				click.echo(f"Error processing {filepath} ({error})", err=True)
+				failed += 1
+	return failed
+
+
+def _id_values(fields):
+	"""Use one representation for comparing singular and multi-credit fields."""
+	ids = {}
+	for key in MBID_TAG_KEYS:
+		value = fields.get(key + "s") if key in MULTI_IDS else None
+		value = value or fields.get(key)
+		if key in MULTI_IDS:
+			if isinstance(value, str):
+				value = [value]
+			if isinstance(value, list) and value and all(isinstance(item, str) and item.strip() for item in value):
+				ids[key] = value
+		elif isinstance(value, str) and value.strip():
+			ids[key] = value
+	return ids
 
 
 def has_all_mbid_tags(handle: MediaFile):
-	"""these files are skipped alltogether"""
-	handle_dict = handle.as_dict()
-	return all(handle_dict.get(key) is not None for key in MBID_TAG_KEYS)
+	return no_of_mbid_tags(handle) == len(MBID_TAG_KEYS)
 
 
 def no_of_mbid_tags(handle: MediaFile):
-	handle_dict = handle.as_dict()
-	return sum([handle_dict.get(key) is not None for key in MBID_TAG_KEYS])
-
-def red_if_none(val: str | None):
-	if val is None:
-		return TermColors.FAIL + "None" + TermColors.ENDC
-	else:
-		return val
+	return len(_id_values(handle.as_dict()))
 
 
 def process_song(filepath: str, ind: int, total: int, fetch_complete: bool, fetch_partial: bool, dry_run=False, debug=False):
 	handle = MediaFile(filepath)
-	has_all = has_all_mbid_tags(handle)
-	has_some = no_of_mbid_tags(handle)
-	status = f"[song] {end_path(filepath, 2)}, has_all: {has_all}, has_some: {has_some}"
-	progprint(ind, total, message=status)
-	# pprint(handle.as_dict(), True)
-
-	# by default, partials and completes are not fetched
-	continue_partials = has_some == 0 or (has_some > 0 and (fetch_partial or fetch_complete))
-	continue_complete = not has_all or (has_all and fetch_complete)
-	# print(f"continue_partials: {continue_partials}, continue_complete: {continue_complete}  ")
-
-	if not (continue_partials and continue_complete):
-		msg = f"[skipped] check args for fetching complete or partial songs. c:{int(not continue_complete)}, p:{int(not continue_partials)}  "
-		progprint(ind, total, message=msg)
-		# print(msg)
+	current = _id_values(handle.as_dict())
+	label = f"[{ind + 1}/{total}] {end_path(filepath, 2)}"
+	if current and not fetch_complete and (not fetch_partial or len(current) == len(MBID_TAG_KEYS)):
+		click.echo(f"{label} [skipped] Existing IDs")
 		return
-	if handle.title is None or handle.artist is None:
-		msg = "[skipped] 'title' and 'artist' tags are required to search MusicBrainz  "
-		progprint(ind, total, message=msg)
-		# print(msg)
+	if not handle.title or not handle.artist:
+		click.echo(f"{label} [skipped] Missing title or artist")
 		return
-	# The fallback likely won't work but i cba to fix it properly for now
-	formb_album = str(handle.album) if handle.album is not None else f"{handle.title} (Single)"
 
-	mb = MBSong(
-		title=str(handle.title),
-		artist=str(handle.artist),
-		album=formb_album,
-		skip_clean_title=True, # this is only useful for youtube songs with messed up titles
-		debug=debug
-	)
 	try:
+		mb = MBSong(
+			title=handle.title, artist=handle.artist, album=handle.album or "",
+			track_number=getattr(handle, "track", None), disc_number=getattr(handle, "disc", None),
+			skip_clean_title=True, debug=debug,
+		)
 		mb.fetch_song()
-	except:
-		print("coundn't fetch tags from musicbrainz, skipping...")
+		found = _id_values(mb.get_mbid_tags())
+	except Exception as error:
+		click.echo(f"{label} [skipped] MusicBrainz lookup failed ({type(error).__name__})", err=True)
+		return False
 
-	if debug:
-		pprint(mb.get_mbid_tags())
-	if dry_run:
-		msg = "[skipped] didn't write due to --dry-run  "
-		# progprint(ind, total, message=msg)
-		print(msg)
-		print(mb.get_mb_tags())
-		print(json.dumps(mb.get_mbid_tags(), indent=2))
+	if not found:
+		click.echo(f"{label} [skipped] No matching IDs")
 		return
-	else:
-		for [k, v] in mb.get_mbid_tags().items():
-			setattr(handle, k, v)
-		handle.save()
-		ptags = mb.get_mb_tags()
-		msg = ""
-		if ptags is not None:
-			if ptags["artist"] is None or ptags["title"] is None or ptags["album"] is None:
-				pprint(ptags)
-			msg = f"[ok] written IDs for result: {red_if_none(ptags['artist'])} - {red_if_none(ptags['title'])} (on {red_if_none(ptags['album'])})  "
-		else:
-			msg = "[ok] written!  "
-		# print(msg)
-		progprint(ind, total, message=msg)
+
+	# An incomplete lookup cannot safely replace existing IDs or mix two recordings.
+	conflict = any(found[key] != current[key] for key in found.keys() & current.keys())
+	if conflict and not (fetch_complete and current.keys() <= found.keys() and "mb_trackid" in found):
+		click.echo(f"{label} [skipped] Conflicting IDs in partial match")
+		return
+	changes = {key: value for key, value in found.items() if current.get(key) != value}
+	if not changes:
+		click.echo(f"{label} [skipped] No changes")
+		return
+	if debug:
+		click.echo(f"{label} Matched fields {', '.join(found)}", err=True)
+	if dry_run:
+		click.echo(f"{label} [dry-run] Proposed changes")
+		click.echo(json.dumps(changes, indent=2))
+		return
+	for key, value in changes.items():
+		setattr(handle, key + "s" if key in MULTI_IDS else key, value)
+	if handle.type == "mp3" and handle.mgfile.tags.version[:2] == (2, 3):
+		# Preserve the tag version of portable-player files when adding IDs.
+		handle.id3v23 = True
+	handle.save()
+	click.echo(f"{label} [ok] Wrote {', '.join(changes)}")
+
 
 @click.command()
 @click.argument("input_path", type=click.Path(exists=True, file_okay=True, resolve_path=True))
-@click.option("--fetch-complete", "-c", is_flag=True, help=f"Fetch from MusicBrainz even if has {", ".join(MBID_TAG_KEYS)} present.")
-@click.option("--fetch-partial", "-p", is_flag=True, help="Fetch from MusicBrainz even if has some mb_* tags present.")
-@click.option("--dry-run", "-d", is_flag=True, help="Don't write to any files, just print out the mb_* tags")
-@click.option("--debug", "-g", is_flag=True, help="Prints out extra information for debugging. Does not imply --dry-run.")
+@click.option("--fetch-complete", "-c", is_flag=True, help="Recheck all files, including files with complete MusicBrainz IDs.")
+@click.option("--fetch-partial", "-p", is_flag=True, help="Fill missing IDs in partially tagged songs.")
+@click.option("--dry-run", "-d", is_flag=True, help="Preview IDs without updating media files.")
+@click.option("--debug", "-g", is_flag=True, help="Print lookup diagnostics to stderr. Does not imply --dry-run.")
 def mbtag_cli(input_path: click.Path, fetch_complete=False, fetch_partial=False, dry_run=False, debug=False):
-	process_directory(input_path, fetch_complete, fetch_partial, dry_run, debug)
+	"""Look up MusicBrainz IDs for an existing song or directory."""
+	if process_directory(input_path, fetch_complete, fetch_partial, dry_run, debug):
+		raise click.exceptions.Exit(1)
+
 
 if __name__ == "__main__":
 	mbtag_cli()

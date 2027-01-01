@@ -1,4 +1,5 @@
 import sys
+from uuid import uuid4
 from pathlib import Path
 
 from click.testing import CliRunner
@@ -8,8 +9,8 @@ from shiradl.cli import cli
 
 TESTS_DIR = Path(__file__).parent
 CONFIG_FILE = TESTS_DIR / "test_config.json"
-DOWNLOADS_DIR = TESTS_DIR / "downloads"
-MB_TAGS = ["mb_artistid","mb_albumartistid","mb_releasetrackid","mb_releasegroupid"]
+DOWNLOADS_DIR = TESTS_DIR / "downloads" / uuid4().hex
+MB_TAGS = ["mb_trackid","mb_artistid","mb_albumartistid","mb_releasetrackid","mb_releasegroupid"]
 
 def _print_invoke_output(text: str) -> None:
 	if text:
@@ -42,7 +43,7 @@ def mediafile_dict(path: Path, include_none = False) -> dict:
 	if include_none:
 		_allowed_types.append(type(None))
 	allowed_types = tuple(_allowed_types)
-	excluded_fields = {"lyrics"}
+	excluded_fields = {"lyrics", "shiradl_source"}
 
 	mf = MediaFile(path)
 	return {

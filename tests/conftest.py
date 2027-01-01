@@ -1,9 +1,7 @@
-import shutil
 import sys
 
 import pytest
 import requests_cache
-from test_harness import DOWNLOADS_DIR
 
 
 @pytest.hookimpl(trylast=True)
@@ -26,11 +24,3 @@ def disable_requests_cache():
 	"""Tests should never read from or write to the requests cache."""
 	with requests_cache.disabled():
 		yield
-
-
-@pytest.fixture(scope="session", autouse=True)
-def clear_downloads():
-	"""Clear the downloads directory once before the entire test session."""
-	if DOWNLOADS_DIR.exists():
-		shutil.rmtree(DOWNLOADS_DIR)
-	DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)

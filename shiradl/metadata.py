@@ -1,244 +1,139 @@
 import datetime
-import random
 import re
-from collections import Counter
 from pathlib import Path
 
-from requests_cache import CachedSession
-
-from .tagging import Tags, get_1x1_cover
+from .tagging import Tags, cover_urls, prepare_cover
+from .tagging import get_1x1_cover as get_1x1_cover  # Public alias retained for existing callers.
 
 TIGER_SINGLE = "tiger:is_single:true"
-req = CachedSession("shira_requests_cache", expire_after=60, use_cache_dir=True)
+
 
 def parse_datestring(datestr: str):
-	"""parse YYYYMMDD or YYYY-MM-DD into { year: str, month: str, day: str }"""
-	if re.match(r"^\d{8}$", datestr):
-		return { "year": datestr[0:4], "month": datestr[4:6], "day": datestr[6:8] }
-	elif "-" in datestr and re.match(r"^\d{4}-\d{2}-\d{2}$", datestr):
-		parts = datestr.split("-")
-		return { "year": parts[0], "month": parts[1], "day": parts[2] }
+	"""Parse YYYYMMDD or YYYY-MM-DD, rejecting impossible calendar dates."""
+	if not re.fullmatch(r"\d{8}|\d{4}-\d{2}-\d{2}", datestr):
+		raise ValueError(f"Expected YYYYMMDD or YYYY-MM-DD, got {datestr!r}")
+	year, month, day = datetime.date.fromisoformat(datestr).isoformat().split("-")
+	return {"year": year, "month": month, "day": day}
+
+
+def get_year(track: dict, ytmusic_album: dict | None = None) -> tuple[str | None, str | None]:
+	"""Keep year-only dates at their original precision and omit unknown values."""
+	for value in (track.get("release_date"), track.get("upload_date")):
+		text = str(value or "").strip()
+		if re.fullmatch(r"\d{4}(?:-?(?:0[1-9]|1[0-2]))?", text) and int(text[:4]):
+			return text[:4], None
+		try:
+			parts = parse_datestring(text)
+		except ValueError:
+			continue
+		return parts["year"], "{year}-{month}-{day}T00:00:00Z".format(**parts)
+	for value in ((ytmusic_album or {}).get("year"), track.get("release_year")):
+		year = str(value or "").strip()
+		if re.fullmatch(r"\d{4}", year) and int(year):
+			return year, None
+	return None, None
+
+
+def _first_text(info: dict, *keys: str) -> str:
+	for key in keys:
+		value = info.get(key)
+		if isinstance(value, str) and value.strip() and value.strip().lower() != "null":
+			return value.strip()
+	return ""
+
+
+def _youtube_title_artist(info: dict) -> tuple[str, str]:
+	title = _first_text(info, "title", "fulltitle", "track", "alt_title")
+	artist = _first_text(info, "artist")
+	channel = _first_text(info, "channel", "creator", "uploader")
+	if title.count(" - ") == 1:
+		left, right = (s.strip() for s in title.split(" - ", 1))
+		credit = (artist or channel).casefold()
+		if left and right:
+			if right.casefold() == credit:
+				# A song-first title with a known artist after the dash.
+				return left, artist or right
+			if re.search(r"\b(remix|animatic)\b", left, re.I):
+				# Without a reliable artist match, keep the whole title.
+				return title, artist or channel
+			if re.fullmatch(r"(?:\S+ )?(?:remix|animatic)", right, re.I):
+				return title, artist or channel
+			return right, artist or left
+	return title, artist or channel
+
+
+def get_youtube_maxres_thumbnail(info: dict) -> str:
+	"""Select a candidate without doing I/O. prepare_cover validates the image."""
+	return next(cover_urls(info), "")
+
+
+def _positive_int(value: object, fallback: int = 1) -> int:
+	try:
+		number = int(value)
+	except (ValueError, TypeError, OverflowError):
+		return fallback
+	return number if number > 0 else fallback
+
+
+def smart_metadata(
+	info: dict, temp_location: Path, cover_format="JPEG", cover_crop_method="auto",
+	*, fetch_cover=False, preserve_title=False,
+) -> Tags:
+	"""Build fallback tags without relying on optional metadata or artwork."""
+	domain = str(info.get("webpage_url_domain") or "").lower().rstrip(".")
+	soundcloud = (
+		info.get("_shiradl_source") == "soundcloud"
+		or domain == "soundcloud.com" or domain.endswith(".soundcloud.com")
+	)
+	if soundcloud:
+		title = _first_text(info, "title", "track", "fulltitle")
+		artist = _first_text(info, "artist", "uploader", "creator")
+		album = _first_text(info, "playlist", "album")
 	else:
-		raise Exception(f"parse_datesting: unknown format of '{datestr}' - use YYYY-MM-DD or YYYYMMDD")
+		title, artist = _youtube_title_artist(info)
+		album = _first_text(info, "album", "playlist")
 
-
-def get_year(track: dict[str, str | int], ytmusic_album: dict[str, str | int] | None = None):
-	""":returns release_year, release_date"""
-	date = {
-		"day": "01",
-		"month": "01",
-		"year": ""
-	}		
-	release_date = ""
-	release_year = ""
-
-	upload_date = track.get("release_date") or track.get("upload_date")
-	upload_date = str(upload_date) if upload_date is not None else None
-
-	if upload_date: # YYYYMMDD
-		date = parse_datestring(upload_date)
-	elif ytmusic_album is not None:
-		date["year"] = str(ytmusic_album.get("year") or track.get("release_year"))
-
-	release_year = date["year"]
-	release_date = datetime.datetime(day=int(date["day"]), month=int(date["month"]), year=int(date["year"])).isoformat() + "Z"
-			
-	return release_year, release_date
-
-def dash_split(info, title_key: str,  obj):
-	split_title = info[title_key].split(" - ")
-
-	classic_ordering = True
-	for keyword in ["animatic", "remix"]:
-		if keyword in info[title_key].lower():
-			obj["artist"].append(info["channel"])
-			obj["title"].append(split_title[0] if keyword in split_title[1].lower() else split_title[0])
-			classic_ordering = False
-			break
-	if classic_ordering:
-		obj["artist"].append(split_title[0])
-		obj["title"].append(split_title[1])
-	
-	return obj
-
-
-def smart_tag(list_of_keys: list[str], data_obj: dict, additional_values: list[str]):
-	"""
-	counts how many times each value occurs and returns the value that occurs the most
-	"""
-	tags = additional_values if additional_values is not None else []
-	for item in list_of_keys:
-		if item in data_obj:
-			tags.append(data_obj[item])
-
-	for i, tag in enumerate(tags):
-		if isinstance(tag, int):
-			tags[i] = str(tag)
-
-	# filter out none and 'null'
-	cleaned_tags = list(filter(lambda x: x is not None and x != "null", tags))
-	if not cleaned_tags:
-		return "", []
-
-	counts = Counter(cleaned_tags) # count how many times a string occurs in the tags list
-	counts_entries = list(counts.items())
-	sorted_counts = sorted(counts_entries, key = lambda x: x[1]) # sort it (ascending)
-	dehashed_counts = list(reversed(sorted_counts)) # reverse (descending)
-
-	top_result = dehashed_counts[0][0]
-
-	# resolve conficlics
-	if len(dehashed_counts) > 1 and dehashed_counts[0][1] == dehashed_counts[1][1]:
-		second_result = dehashed_counts[1][0]
-
-		# for example if years look like this: [('2017', 1), ({'year': '2017', 'month': '10', 'day': '19'}, 1)]
-		if isinstance(top_result, str) and isinstance(second_result, dict):
-			top_result, second_result = second_result, top_result
-
-	return top_result, cleaned_tags
-
-# site extractors
-def youtube_extractor(info):
-	md_keys = { "title": ["title", "track", "alt_title"], "artist": ["artist", "channel", "creator"], "albumartist": [], "album": ["album"] }
-	add_values = { "title": [], "artist": [], "albumartist": [], "album": [], "year": [], }
-
-	# video title is: Artist - Title format
-	if info["title"].count(" - ") == 1:
-		add_values = dash_split(info, "title", add_values)
-	if info["fulltitle"].count(" - ") == 1:
-		add_values = dash_split(info, "fulltitle", add_values)
-
-	# channel is: Artist - Topic was superseeded by YTMusic API
-
-	return md_keys, add_values
-
-def soundcloud_extractor(info):
-	md_keys = {
-		"title": ["title", "track", "fulltitle"],
-		"artist": ["artist", "uploader", "creator"],
-		"albumartist": ["artist", "uploader", "creator"],
-		"album": ["album", "playlist"],
-	}
-	add_values = { "title": [], "artist": [], "albumartist": [], "album": [], "year": [], }
-
-	return md_keys, add_values
-
-def get_youtube_maxres_thumbnail(info):
-	# sometimes info["thumbnail"] results in the fallback youtube 404 gray thumbnail
-	pinged_urls = []
-	thumbs = list(reversed(info["thumbnails"]))
-
-	def ping_yt(url: str):
-		res = req.get(str(t["url"]))
-		pinged_urls.append(t["url"])
-		return res
-
-	for t in thumbs: # try to get maxresdefault
-		if t["url"] in pinged_urls:
-			continue
-		if t["url"].endswith("/maxresdefault.jpg") or t["url"].endswith("/maxresdefault.png"):
-			res = ping_yt(t["url"])
-			if res.status_code == 404:
-				continue
-			return str(t["url"])
-	for t in thumbs: # otherwise, just take the one with the best preference but out format
-		if t["url"] in pinged_urls:
-			continue
-		if t["url"].endswith(".jpg") or t["url"].endswith(".png"):
-			res = ping_yt(t["url"])
-			if res.status_code == 404:
-				continue
-			return str(t["url"])
-	return str(info["thumbnail"])
-
-# based on the original https://github.com/KraXen72/tiger
-def smart_metadata(info, temp_location: Path, cover_format = "JPEG", cover_crop_method = "auto"):
-	"""
-	grabs as much info as it can from all over the place
-	gets the most likely tag and returns a dict
-	"""
-	
-	thumbnail = get_youtube_maxres_thumbnail(info)
-	# thumbnail = info["thumbnail"]
+	if preserve_title:
+		title = _first_text(info, "title", "fulltitle", "track") or title
+	else:
+		title = clean_title(title)
+	title = title or "Unknown Track"
+	artist = artist or "Unknown Artist"
+	track = _positive_int(info.get("playlist_index") if soundcloud else info.get("track_number"))
+	total = _positive_int(info.get("n_entries") if soundcloud else info.get("track_total"))
 	md: Tags = {
-		"title": "",
-		"artist": "",
-		"album": "",
-		"albumartist": "",
-		"track": 1,
-		"tracktotal": 1,
-		"year": "",
-		"date": "",
-		"cover_url": thumbnail,
-		"cover_bytes": get_1x1_cover(
-			thumbnail, 
-			temp_location, 
-			info.get("id") or clean_title(info.get("title")) or str(random.randint(0, 9) * "16"), 
-			cover_format, 
-			cover_crop_method
-		)
+		"title": title,
+		"artist": artist,
+		"album": album or f"{title} (Single)",
+		"albumartist": _first_text(info, "album_artist", "albumartist") or artist,
+		"track": track,
+		"tracktotal": max(track, total),
+		"cover_url": get_youtube_maxres_thumbnail(info),
 	}
-	md_keys = { "title": [], "artist": [], "albumartist": [], "album": [], "year": [], } # keys to check from the 'info object'. site specific.
-	add_values = { "title": [], "artist": [], "albumartist": [], "album": [], "year": [], }
-	others = { "title": [], "artist": [], "albumartist": [], "album": [], "year": [], }
-
-	domain = info["webpage_url_domain"]
-	match domain:
-		case "soundcloud.com":
-			md_keys, add_values = soundcloud_extractor(info)
-		case _:
-			if domain != "youtube.com":
-				print("[warning] unsupported domain:", str(domain), "using youtube extractor as fallback.")
-			md_keys, add_values = youtube_extractor(info)
-	
-	md["title"], others["title"] = smart_tag(md_keys["title"], info, add_values["title"])
-	md["artist"], others["artist"] = smart_tag(md_keys["artist"], info, add_values["artist"])
-	md["albumartist"], others["albumartist"] = smart_tag(md_keys["albumartist"], info, [md["artist"]] + add_values["albumartist"])
-
-	raw_title = str(md["title"]).strip()
-	md["title"] = clean_title(raw_title) or raw_title or "Unknown Track"
-
-	# fallback: title (Single) => album, only if there is no album yet
-	if not info.get("album") and not info.get("playlist") and len(add_values["album"]) == 0:
-		add_values["album"].append(f"{md['title']} (Single)")
-
-	md["album"], others["album"] = smart_tag(md_keys["album"], info, add_values["album"])
-	md["year"], md["date"] = get_year(info)
-	if domain == "soundcloud.com":
-		md["track"] = int(info.get("playlist_index") or 1)
-		md["tracktotal"] = int(info.get("n_entries") or 1)
-
-	if "(Single)" in md["album"]:
-		md["comments"] = TIGER_SINGLE # TODO remove this later?
-
+	if not album:
+		md["comments"] = TIGER_SINGLE
+	year, date = get_year(info)
+	if year:
+		md["year"] = year
+	if date:
+		md["date"] = date
+	if info.get("disc_number") or info.get("disc"):
+		md["disc"] = _positive_int(info.get("disc_number") or info.get("disc"))
+	if info.get("disc_total") or info.get("disctotal"):
+		md["disctotal"] = _positive_int(info.get("disc_total") or info.get("disctotal"))
+	if fetch_cover:
+		md["cover_bytes"] = prepare_cover(md, info, None, cover_format, cover_crop_method, 0, 94)
 	return md
 
-bracket_tuples =[["[", "]"], ["【", "】"], ["「", "」"], ["（", "）"]]
-title_banned_chars = ["♪"]
 
-# https://stackoverflow.com/a/49986645/13342359
-yeet_emoji = re.compile(pattern = "["
-	"\U0001F600-\U0001F64F"  # emoticons
-	"\U0001F300-\U0001F5FF"  # symbols & pictographs
-	"\U0001F680-\U0001F6FF"  # transport & map symbols
-	"\U0001F1E0-\U0001F1FF"  # flags (iOS)
-"]+", flags = re.UNICODE)
+_PROMO = re.compile(
+	r"[\[【「（]\s*(?:(?:official\s+)?(?:music\s+video|video|audio|lyric[s]?(?:\s+video)?)"
+	r"|(?:full\s+)?hd|4k|out now|now on all platforms)\s*[\]】」）]"
+	r"|\*(?:OUT NOW|NOW ON ALL PLATFORMS)\*",
+	re.IGNORECASE,
+)
 
-def clean_title(title: str):
-	"""clean up youtube titles with regex and a lot of black magic"""
 
-	for char in title_banned_chars:
-		title = title.replace(char, "")
-	for lb, rb in bracket_tuples: 
-		lbe, rbe = re.escape(lb), re.escape(rb) # check for all matching variations of brackets
-		for m in re.finditer(rf"{lbe}([^{lbe}{rbe}]+){rbe}", title):
-			subs = "" # preserve info about a song cover or it's japanese title
-			if "cover" in m.group(0).lower() or re.match(r"^[一-龠]+|[ぁ-ゔ]+|[ァ-ヴー]+|[々〆〤ヶ]+|\s+$", m.group(1)) is not None:
-				subs = f"[{m.group(1)}]"
-			title = title.replace(m.group(0), subs)
-	
-	title = re.sub(yeet_emoji, "", title) # remove emoji
-	title = re.sub(r"\*\b[A-Z ]+\b\*", "", title) # remove stuff like *NOW ON ALL PLATFORMS*
-	title = re.sub(r"(\S)\[", r"\g<1>" + " [", title, flags=re.MULTILINE) # jap title whitespace fix
-	title = re.sub(r"\s{2,}", " ", title) # multiple spaces fix
-	return title.replace("_", "-").strip()
+def clean_title(title: str) -> str:
+	"""Only strip recognized promotional text. Keep version labels and emoji."""
+	return re.sub(r"\s+", " ", _PROMO.sub("", title)).strip() or title.strip()

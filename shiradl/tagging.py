@@ -1,23 +1,25 @@
 from __future__ import annotations
 
-import functools
-import os
+import logging
+import re
 from io import BytesIO
+from itertools import islice
 from pathlib import Path
 from statistics import mean, stdev
-from typing import NotRequired, TypedDict
+from typing import Iterator, NotRequired, TypedDict
+from urllib.parse import unquote, urlsplit
 
 from dateutil import parser
 from mediafile import Image as MFImage
 from mediafile import ImageType, MediaFile
-from PIL import Image, ImageFilter, ImageOps
+from PIL import Image, ImageOps
 from requests_cache import CachedSession
 
-AVG_THRESHOLD = 10
-CHANNEL_THRESHOLD = 15
-MV_SEPARATOR = "/"#" & " # TODO make this configurable
+MV_SEPARATOR = "/"
 MV_SEPARATOR_VISUAL = " & "
 req = CachedSession("shira_requests_cache", expire_after=3600, use_cache_dir=True)
+logger = logging.getLogger(__name__)
+
 
 class Tags(TypedDict):
 	title: str
@@ -26,153 +28,177 @@ class Tags(TypedDict):
 	albumartist: str | list[str]
 	track: int
 	tracktotal: int
-	year: str
-	date: str
-	cover_url: str
-	cover_bytes: NotRequired[bytes]
+	year: NotRequired[str]
+	date: NotRequired[str]
+	disc: NotRequired[int]
+	disctotal: NotRequired[int]
+	cover_url: NotRequired[str]
+	cover_bytes: NotRequired[bytes | None]
 	rating: NotRequired[int]
 	comments: NotRequired[str]
 	lyrics: NotRequired[str]
+	shiradl_source: NotRequired[str]
 
-fallback_mv_keys = ["artist", "albumartist"]
 
-def metadata_applier(tags: Tags, fixed_location: Path, exclude_tags: list[str], fallback_mv = True):
-	"""set fallback_mv = True until auxio supports proper multi-value m4a tags from mutagen"""
-	handle = MediaFile(fixed_location)
+def metadata_applier(
+	tags: Tags, fixed_location: Path, exclude_tags: list[str], fallback_mv=True, *, id3v23=False,
+):
+	"""Write prepared tags. No artwork requests or other network I/O happen here."""
+	handle = MediaFile(fixed_location, id3v23=id3v23)
 	handle.delete()
-	# print({**tags, "cover_bytes": ""})
-	for k, v in tags.items():
-		if k in exclude_tags or k in ["cover_url", "cover_bytes"]: 
+	for key, value in tags.items():
+		if key in exclude_tags or key in ("cover_url", "cover_bytes", "disc", "disctotal") or value is None:
 			continue
-		if k == "date":
-			v = parser.isoparse(str(v)).date()
-		if isinstance(v, list):
-			if not fallback_mv or (k not in fallback_mv_keys):
-				setattr(handle, f"{k}s", v) # will not work for all single => multi migrations
-			if k in fallback_mv_keys:
-				setattr(handle, k,  MV_SEPARATOR.join(v) if fallback_mv else MV_SEPARATOR_VISUAL.join(v))
+		if key == "year" and not re.fullmatch(r"\d{4}", str(value)):
+			continue
+		if key == "date":
+			# isoparse would silently turn a bare year into January 1.
+			if not re.match(r"^(?:\d{8}|\d{4}-\d{2}-\d{2})(?:$|[T ])", str(value)):
+				continue
+			try:
+				value = parser.isoparse(str(value)).date()
+			except (ValueError, OverflowError):
+				continue
+		if isinstance(value, list):
+			if fallback_mv and key in ("artist", "albumartist"):
+				setattr(handle, key, MV_SEPARATOR.join(value))
+			else:
+				setattr(handle, f"{key}s", value)
 		else:
-			setattr(handle, k, v)
-	
-	if "cover" not in exclude_tags:
-		cover_bytes = tags.get("cover_bytes") or get_cover(tags["cover_url"])
-		handle.images = [ MFImage(data=cover_bytes, desc="Cover", type=ImageType.front) ]
+			setattr(handle, key, value)
 
-	handle.disc = 1
-	handle.disctotal = 1
+	if "cover" not in exclude_tags and (cover := tags.get("cover_bytes")):
+		handle.images = [MFImage(data=cover, desc="Cover", type=ImageType.front)]
+	disc = tags.get("disc") or 1
+	if "disc" not in exclude_tags:
+		handle.disc = disc
+	if "disctotal" not in exclude_tags:
+		handle.disctotal = tags.get("disctotal") or disc
 	handle.save()
 
-# cover shenanigans
 
-@functools.lru_cache
-def get_cover(url):
-	return req.get(url).content
+def cover_urls(info: dict, preferred: str | None = None) -> Iterator[str]:
+	"""Try high-resolution images first and retain a plain thumbnail as fallback."""
+	thumbs = info.get("thumbnails")
+	urls = [
+		item["url"] for item in reversed(thumbs if isinstance(thumbs, (list, tuple)) else [])
+		if isinstance(item, dict) and isinstance(item.get("url"), str)
+	]
+	best = next((url for url in urls if "/maxresdefault." in url), None)
+	candidates = [preferred, best, info.get("thumbnail"), *urls]
+	seen = set()
+	for url in candidates:
+		if isinstance(url, str) and url.startswith(("https://", "http://")) and url not in seen:
+			seen.add(url)
+			yield url
 
-def get_cover_local(file_path: Path, id_or_url: str, is_soundcloud: bool):
-	"""
-	reads a local image as bytes.  
-	if given a directory, finds the matching image by filename stem matching id_or_url
-	"""
-	if file_path.is_file():
-		return file_path.read_bytes()
-	elif file_path.is_dir():
-		for filename in os.listdir(file_path):
-			fp = file_path / filename
-			if (not fp.is_file()) or (fp.suffix.lower() not in [".jpg", ".jpeg", ".png"]):
-				continue
-			if (is_soundcloud and id_or_url.split("/")[-1] == fp.stem) or (is_soundcloud is False and id_or_url == fp.stem):
-				return fp.read_bytes()
+
+def get_cover(url: str) -> bytes | None:
+	"""Try a single thumbnail twice at most, retrying only transient failures."""
+	for _ in range(2):
+		try:
+			response = req.get(url, timeout=(3, 5))
+			if 200 <= response.status_code < 300:
+				return response.content
+			if response.status_code not in (408, 429, 500, 502, 503, 504):
+				return None
+		except OSError:
+			# requests.RequestException inherits OSError.
+			continue
+		except ValueError:
+			return None
 	return None
 
-def get_dominant_color(pil_img: Image.Image) -> tuple[int, int, int, int]:
-	img = pil_img.copy().convert("RGBA")
-	img = img.resize((1, 1), resample=Image.Resampling.NEAREST)
-	
-	pixel = img.getpixel((0, 0))
 
-	# Explicitly ensure the return type is always Tuple[int, int, int, int]
-	if isinstance(pixel, tuple) and len(pixel) == 4:
-		return pixel
+def get_cover_local(file_path: Path, id_or_url: str, is_soundcloud: bool) -> bytes | None:
+	"""Read a supplied file or locate artwork named after a video ID or track slug."""
+	try:
+		if file_path.is_file():
+			return file_path.read_bytes()
+		if file_path.is_dir():
+			stem = id_or_url
+			if is_soundcloud:
+				stem = unquote(urlsplit(id_or_url).path.rstrip("/").rsplit("/", 1)[-1])
+			for fp in file_path.iterdir():
+				if fp.stem == stem and fp.suffix.lower() in {".jpg", ".jpeg", ".png"} and fp.is_file():
+					return fp.read_bytes()
+	except (OSError, ValueError):
+		logger.warning("Local cover is unreadable. Continuing without that image.")
+	return None
+
+
+def sample_image_corners(rgb_image, width, height, border_offset=50):
+	"""Scale the inset down for small or very narrow thumbnails."""
+	x, y = min(border_offset, width // 8), min(border_offset, height // 8)
+	return [rgb_image.getpixel((i, j)) for i in (x, width - 1 - x) for j in (y, height - 1 - y)]
+
+
+def determine_image_crop(image: Image.Image):
+	"""Choose crop for uniform edges, padding when it preserves more artwork."""
+	sample = image.convert("RGB")
+	sample.thumbnail((512, 512))
+	colors = sample_image_corners(sample, *sample.size)
+	deviations = [stdev(channel) for channel in zip(*colors)]
+	corners = sample_image_corners(sample, *sample.size, 0)
+	fill = corners[0] if len(set(corners)) == 1 else None
+	method = "crop" if mean(deviations) < 10 and max(deviations) < 15 else "pad"
+	return method, fill
+
+
+def _encode_cover(data: bytes, fmt: str, crop: str, size: int, quality: int) -> bytes:
+	with Image.open(BytesIO(data)) as source:
+		if source.width * source.height > 36_000_000:
+			raise ValueError("Cover exceeds the image size limit")
+		image = ImageOps.exif_transpose(source).convert("RGBA")
+	if image.width != image.height:
+		fill = None
+		if crop == "auto":
+			crop, fill = determine_image_crop(image)
+		if crop == "crop":
+			side = min(image.size)
+			x, y = (image.width - side) // 2, (image.height - side) // 2
+			image = image.crop((x, y, x + side, y + side))
+		else:
+			side = max(image.size)
+			if size:
+				side = min(size, side)
+			fill = fill or image.resize((1, 1), Image.Resampling.BOX).getpixel((0, 0))
+			image = ImageOps.pad(image, (side, side), color=fill)
+	if size and image.width > size:
+		image.thumbnail((size, size), Image.Resampling.LANCZOS)
+	output = BytesIO()
+	if fmt.lower() in ("jpg", "jpeg"):
+		rgb = Image.new("RGB", image.size, "white")
+		rgb.paste(image, mask=image.getchannel("A"))
+		rgb.save(output, format="JPEG", quality=quality)
 	else:
-		return (0,0,0,255)
+		image.save(output, format="PNG")
+	return output.getvalue()
 
-def sample_image_corners(rgb_image, width, height, border_offset = 50):
-	sample_colors = []
-	regions = [
-		(border_offset, border_offset), # topleft
-		(width - border_offset, border_offset), #topright
-		(border_offset, height - border_offset),   #botleft
-		(width - border_offset, height - border_offset), #botright
-		# (border_slice_center, height//2), #left center
-		# (width//2 + height//2 + border_slice_center, height//2) #right center
-	]
-	for sx, sy in regions:
-		r, g, b = rgb_image.getpixel((sx, sy))
-		sample_colors.append((r, g, b))
-	return sample_colors
 
-def determine_image_crop(image_bytes: bytes):
-	"""
-	samples 4 pixels near the corners and 2 from centers of side slices of the thumbnail (which is first smoothed and reduced to 64 colors)
+def prepare_cover(
+	tags: Tags, info: dict, local_bytes: bytes | None, cover_format: str, cover_crop: str,
+	cover_size: int, cover_quality: int,
+) -> bytes | None:
+	"""Prepare one image for both the embedded tag and optional sidecar."""
+	def candidates():
+		if local_bytes:
+			yield local_bytes
+		if tags.get("cover_bytes"):
+			yield tags["cover_bytes"]
+		for url in islice(cover_urls(info, tags.get("cover_url")), 4):
+			yield get_cover(url)
 
-	returns 'crop' if average of standard deviation of r, g and b color channels 
-	from each sample point is lower than a than a threshold, otherwise returns 'pad'
-	"""
-	pil_img = Image.open(BytesIO(image_bytes))
-	filt_image = pil_img.filter(ImageFilter.SMOOTH).convert("P", palette=Image.Palette.ADAPTIVE, colors=64)
-	rgb_filt_image = filt_image.convert("RGB")
-	
-	width, height = rgb_filt_image.size
-	sample_colors50 = sample_image_corners(rgb_filt_image, width, height, 50)
-	sample_colors0 = sample_image_corners(rgb_filt_image, width, height, 1)
+	for data in candidates():
+		if not data:
+			continue
+		try:
+			return _encode_cover(data, cover_format, cover_crop, cover_size, cover_quality)
+		except (OSError, ValueError, SyntaxError, EOFError, OverflowError, Image.DecompressionBombError):
+			logger.debug("Ignoring invalid cover image", exc_info=True)
+	return None
 
-	reds, greens, blues = [], [], []
-	for r,g,b in sample_colors50:
-		reds.append(r)
-		greens.append(g)
-		blues.append(b)
 
-	dev_red = stdev(reds)
-	dev_green = stdev(greens)
-	dev_blue = stdev(blues)
-	avg_dev = mean([dev_red, dev_green, dev_blue])
-
-	# if 4 true corners are 100% equal, fill with that.
-	# TODO later, crop the borders off of a black-bordered thumbnail for real cropping
-	fill_recc = sample_colors0[0] if len(set(sample_colors0)) == 1 else None
-	# print("average:", avg_dev, "colors:", dev_red, dev_green, dev_blue)
-
-	if avg_dev < AVG_THRESHOLD and dev_red < CHANNEL_THRESHOLD and dev_green < CHANNEL_THRESHOLD and dev_blue < CHANNEL_THRESHOLD:
-		return "crop", fill_recc
-	else:
-		return "pad", fill_recc
-
-def get_1x1_cover(url: str, temp_location: Path, uniqueid: str, cover_format = "JPEG", cover_crop_method = "auto"):
-	image_bytes = req.get(url).content
-	pil_img = Image.open(BytesIO(image_bytes))
-
-	width, height = pil_img.size
-	aspect_ratio = width / height
-
-	if aspect_ratio == 1:
-		return image_bytes
-
-	width, height = pil_img.size
-	recc_fill_color = None
-
-	if cover_crop_method == "auto":
-		cover_crop_method, recc_fill_color = determine_image_crop(image_bytes)
-	
-	if cover_crop_method == "crop":
-		img_half = round(width / 2)
-		rect_half = round(height / 2)
-		pil_img = pil_img.crop((img_half - rect_half, 0, img_half + rect_half, height))
-	else:
-		dominant_color = get_dominant_color(pil_img) if recc_fill_color is None else recc_fill_color
-		pil_img = ImageOps.pad(pil_img, (width, width), color=dominant_color, centering=(0.5, 0.5))
-
-	output_bytes = BytesIO()
-	pil_img.save(output_bytes, format=cover_format)
-	output_bytes.seek(0)
-
-	return output_bytes.read()
+def get_1x1_cover(url: str, temp_location: Path, uniqueid: str, cover_format="JPEG", cover_crop_method="auto"):
+	"""Retain the single-URL interface for callers using older releases."""
+	return prepare_cover({"cover_url": url}, {}, None, cover_format, cover_crop_method, 0, 94)
